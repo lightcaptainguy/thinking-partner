@@ -1,0 +1,19 @@
+# Personal data — keep local
+memory/knowledge_graph.json
+embed_cache.json
+memory.json
+config.py
+
+# ChromaDB (old RAG, replaced by Obsidian REST API)
+chroma_db/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.env
+
+# OS
+.DS_Store
+Thumbs.db
