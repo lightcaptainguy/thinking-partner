@@ -13,7 +13,7 @@ def web_search(query: str, max_results: int = 5) -> str:
                 title = r.get("title", "")
                 body  = r.get("body", "")
                 href  = r.get("href", "")
-                results.append(f"**{title}**\n{body}\nURL: {href}")
+                results.append(f"{title}\n{body[:300]}\n{href}")
         return "\n\n".join(results) if results else "No results found."
     except Exception as e:
         return f"[search error] {e}"

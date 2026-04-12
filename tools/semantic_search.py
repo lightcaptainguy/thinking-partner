@@ -9,9 +9,9 @@ import math
 from pathlib import Path
 
 from tools.obsidian import list_notes, read_note
-from config import EMBED_MODEL, EMBED_CACHE_FILE, EMBED_TOP_K
+from config import EMBED_MODEL, EMBED_CACHE_FILE, EMBED_TOP_K, REMOTE_OLLAMA_URL
 
-OLLAMA_EMBED_URL = "http://localhost:11434/api/embeddings"
+OLLAMA_EMBED_URL = f"{REMOTE_OLLAMA_URL}/api/embeddings"
 
 
 def _embed(text: str) -> list[float]:

@@ -15,11 +15,10 @@ import requests
 from pathlib import Path
 from datetime import datetime
 
-from config import EMBED_MODEL, FACT_MODEL, GRAPH_FILE
+from config import EMBED_MODEL, FACT_MODEL, GRAPH_FILE, REMOTE_OLLAMA_URL
 
-_GENERATE_URL = "http://localhost:11434/api/generate"
-
-_EMBED_URL = "http://localhost:11434/api/embeddings"
+_GENERATE_URL = f"{REMOTE_OLLAMA_URL}/api/generate"
+_EMBED_URL    = f"{REMOTE_OLLAMA_URL}/api/embeddings"
 _EMPTY     = {"facts": [], "entities": {}, "turns": []}
 
 

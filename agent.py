@@ -4,16 +4,22 @@ import os
 from datetime import datetime
 
 from config import MAX_STEPS, MEMORY_FILE, VAULT_SESSIONS_FOLDER
+from llm import StepLLM
 from tools.web_search import web_search
 from tools.fetch_page import fetch_page
-from tools.obsidian import search_vault, read_note, write_note, append_note, edit_note, list_notes
+from tools import read_note, write_note, append_note, edit_note, list_notes, search_vault, get_vault_stats, check_status
+from tools.obsidian_cli import ObsidianManager as _OBS
+_obs = _OBS()
 from tools.semantic_search import semantic_search
+from tools.ask_claude import ask_claude
+from tools.lastfm import get_music_taste
 from memory.knowledge_graph import get_relevant_context, store_turn, extract_facts_async
 
 
 class Agent:
     def __init__(self, llm):
-        self.llm = llm
+        self.llm = llm                      # qwen — final answer only
+        self.step_llm = StepLLM()           # gemma4:e2b on Legion Go — step dispatch
         self.history: list[dict] = []       # [{user, assistant, timestamp}]
         self._session_start = datetime.now()
         self._session_turns: list[dict] = []  # turns in this session only
@@ -37,6 +43,10 @@ class Agent:
         context = ""
         thoughts = []
         sources = []
+
+        # Pre-warm 26B on Legion Go while steps run on laptop — parallel load
+        self.llm.warmup()
+
         # Semantic memory: nomic-embed-text finds relevant past turns + facts
         # instead of blindly dumping last N turns into context
         memory_context   = get_relevant_context(query)
@@ -47,20 +57,20 @@ class Agent:
 
         for step in range(MAX_STEPS):
             prompt = self._build_prompt(query, context, history_text)
-            raw = self.llm.generate(prompt)
+            raw = self.step_llm.generate(prompt)
             print(f"\n[step {step+1}] raw output:\n{raw[:300]}\n---")
 
-            thinking, clean = self.llm.extract_thinking(raw)
+            thinking, clean = self.step_llm.extract_thinking(raw)
 
-            # If the model ignored the format entirely, nudge it once
+            # If the step model ignored the format entirely, nudge it once
             if "THOUGHT:" not in clean and "ACTION:" not in clean and step == 0:
                 nudge = (
                     f"{prompt}\n\n"
                     "REMEMBER: You MUST respond with THOUGHT:/ACTION:/INPUT: format.\n"
                     "Start your response with 'THOUGHT:' now.\n"
                 )
-                raw   = self.llm.generate(nudge)
-                thinking, clean = self.llm.extract_thinking(raw)
+                raw   = self.step_llm.generate(nudge)
+                thinking, clean = self.step_llm.extract_thinking(raw)
                 print(f"[nudge result]:\n{raw[:300]}\n---")
 
             thought, action, action_input, final = self._parse(clean)
@@ -81,7 +91,10 @@ class Agent:
             if action in ("NONE", "", None):
                 answer = self.llm.generate_final(query, context, history_text)
                 _, answer = self.llm.extract_thinking(answer)
-                # Fallback: if generate_final returns empty, use raw output
+                if not answer.strip():
+                    # Context probably too long — retry with just the query
+                    answer = self.llm.generate_final(query, "", "")
+                    _, answer = self.llm.extract_thinking(answer)
                 if not answer.strip():
                     answer = raw.strip() or "No response generated."
                 self._save_turn(query, answer)
@@ -140,13 +153,34 @@ class Agent:
 
             elif action == "write_note":
                 filename, content_body = self._parse_write_input(action_input)
-                if filename and content_body:
-                    result = write_note(filename, content_body)
-                    context += f"\n\n[write_note: {filename}] {result}"
-                    sources.append({"type": "note", "ref": filename, "snippet": content_body[:200]})
-                    if result.startswith("[OK]"):
-                        self._save_turn(query, result)
-                        return {"answer": result, "thoughts": thoughts, "sources": sources}
+                if filename:
+                    # Let 26B generate the structured note content instead of using e2b's raw draft
+                    note_prompt = (
+                        f"Write a well-structured, expanded note for the user's vault.\n"
+                        f"Topic/intent: {query}\n"
+                        f"Draft from step model: {content_body}\n\n"
+                        f"Format it properly with markdown headers, expand on the ideas, "
+                        f"add context and structure. Write the note content only, no preamble."
+                    )
+                    structured = self.llm.generate_final(note_prompt, history_text, "")
+                    _, structured = self.llm.extract_thinking(structured)
+                    final_content = structured.strip() if structured.strip() else content_body.strip()
+
+                    # Guard: never write empty content — would wipe existing note
+                    if not final_content:
+                        context += f"\n\n[write_note: {filename}] Skipped — generated content was empty."
+                    else:
+                        # If file already exists, append instead of overwriting
+                        existing = read_note(filename)
+                        if existing and not existing.startswith("[Error") and not existing.startswith("[Not found"):
+                            result = append_note(filename, "\n\n---\n" + final_content)
+                        else:
+                            result = write_note(filename, final_content)
+                        context += f"\n\n[write_note: {filename}] {result}"
+                        sources.append({"type": "note", "ref": filename, "snippet": final_content[:200]})
+                        if result.startswith("[OK]"):
+                            self._save_turn(query, result)
+                            return {"answer": f"Note written to `{filename}`.", "thoughts": thoughts, "sources": sources}
                 else:
                     context += "\n\n[write_note] Bad format — need FILENAME: and CONTENT:"
 
@@ -174,11 +208,80 @@ class Agent:
                 else:
                     context += "\n\n[edit_note] Bad format — need FILENAME:, FIND:, and REPLACE:"
 
+            elif action == "ask_claude":
+                result = ask_claude(action_input)
+                context += f"\n\n[Claude Code response]\n{result}"
+                sources.append({"type": "web", "ref": "Claude Code", "snippet": result[:200]})
+
+            elif action == "lastfm":
+                period = action_input.strip() if action_input.strip() in {"overall","7day","1month","3month","6month","12month"} else "overall"
+                result = get_music_taste(period)
+                context += f"\n\n[Last.fm data]\n{result}"
+                sources.append({"type": "web", "ref": "Last.fm", "snippet": result[:200]})
+
+            elif action == "vault_stats":
+                result = get_vault_stats()
+                context += f"\n\n[Vault Stats]\nNotes: {result.get('notes', 0)}\nCLI: {'yes' if result.get('cli') else 'no'}\nREST: {'yes' if result.get('rest') else 'no'}"
+
+            elif action == "check_status":
+                status = check_status()
+                context += f"\n\n[Obsidian Status]\nVault: {status.get('vault_path', 'unknown')}\nCLI available: {status.get('cli_available', False)}\nREST available: {status.get('rest_available', False)}"
+
+            elif action == "daily_read":
+                result = _obs.daily_read()
+                context += f"\n\n[Daily Note]\n{result}"
+                sources.append({"type": "note", "ref": "daily note", "snippet": result[:200]})
+
+            elif action == "daily_append":
+                result = _obs.daily_append(action_input)
+                context += f"\n\n[Daily Append] {result}"
+
+            elif action == "backlinks":
+                result = _obs.backlinks(action_input)
+                context += f"\n\n[Backlinks: {action_input}]\n{result}"
+                sources.append({"type": "note", "ref": action_input, "snippet": result[:200]})
+
+            elif action == "tags":
+                result = _obs.tags()
+                context += f"\n\n[Vault Tags]\n{result}"
+
+            elif action == "tasks":
+                result = _obs.tasks_all()
+                context += f"\n\n[Tasks]\n{result}"
+
+            elif action == "property_set":
+                # INPUT: FILE: name.md\nNAME: key\nVALUE: val
+                fn_m  = re.search(r"FILE:\s*(.+?)(?:\n|$)", action_input, re.IGNORECASE)
+                nm_m  = re.search(r"NAME:\s*(.+?)(?:\n|$)", action_input, re.IGNORECASE)
+                val_m = re.search(r"VALUE:\s*(.+?)(?:\n|$)", action_input, re.IGNORECASE)
+                if fn_m and nm_m and val_m:
+                    result = _obs.property_set(nm_m.group(1).strip(), val_m.group(1).strip(), fn_m.group(1).strip())
+                    context += f"\n\n[Property Set] {result}"
+                else:
+                    context += "\n\n[property_set] Bad format — need FILE:, NAME:, VALUE:"
+
+            elif action == "move_note":
+                # INPUT: FROM: old.md\nTO: new.md
+                fr_m = re.search(r"FROM:\s*(.+?)(?:\n|$)", action_input, re.IGNORECASE)
+                to_m = re.search(r"TO:\s*(.+?)(?:\n|$)", action_input, re.IGNORECASE)
+                if fr_m and to_m:
+                    result = _obs.move(fr_m.group(1).strip(), to_m.group(1).strip())
+                    context += f"\n\n[Move Note] {result}"
+                else:
+                    context += "\n\n[move_note] Bad format — need FROM: and TO:"
+
+            elif action == "delete_note":
+                result = _obs.delete(action_input.strip())
+                context += f"\n\n[Delete Note] {result}"
+
             else:
                 context += f"\n\n[Unknown action: {action}]"
 
         answer = self.llm.generate_final(query, context, history_text)
         _, answer = self.llm.extract_thinking(answer)
+        if not answer.strip():
+            answer = self.llm.generate_final(query, "", "")
+            _, answer = self.llm.extract_thinking(answer)
         if not answer.strip():
             answer = "Max steps reached with no clear answer."
         self._save_turn(query, answer)
@@ -289,6 +392,12 @@ class Agent:
         final   = _get(r"FINAL:\s*(.*?)$")
 
         action = action.split("\n")[0].strip()
+
+        # If the model set a real action, ignore any FINAL it also emitted.
+        # e2b sometimes outputs FINAL as commentary alongside ACTION — treat it as noise.
+        if action and action.upper() not in ("NONE", ""):
+            final = ""
+
         return thought, action, inp, final
 
     def _parse_edit_input(self, text: str) -> tuple[str, str, str]:
